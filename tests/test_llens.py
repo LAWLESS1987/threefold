@@ -279,3 +279,26 @@ def test_a_missing_vocab_file_fails_closed(tmp_path):
     t = triad(tmp_path)
     os.remove(os.path.join(t["run"], "jlens_vocab.json"))
     assert "lens leg: artifacts readable" in failing(run_verify(t))
+
+
+# Install pins (C10, K2, 2026-12-06). The README reports results measured at jacobian-lens 581d398; an install line
+# without that revision fetches whatever upstream HEAD is that day. CI's own test dependencies were unpinned too.
+JLENS_COMMIT = "581d398613e5602a5af361e1c34d3a92ea82ba8e"
+
+
+def test_every_jlens_install_line_pins_the_measured_commit():
+    text = open(os.path.join(ROOT, "requirements.txt"), encoding="utf-8").read()
+    lines = [s for s in text.splitlines() if "jlens @ git+" in s]
+    assert lines, "requirements.txt names no jlens install line"
+    unpinned = [s for s in lines if "jacobian-lens@" + JLENS_COMMIT not in s]
+    assert not unpinned, unpinned
+
+
+def test_ci_pip_installs_pin_every_package_exactly():
+    import re
+    text = open(os.path.join(ROOT, ".github", "workflows", "tests.yml"), encoding="utf-8").read()
+    installs = [s.split("pip install", 1)[1] for s in text.splitlines() if "pip install" in s]
+    assert installs, "the workflow installs nothing with pip"
+    loose = [a for line in installs for a in line.split()
+             if not a.startswith("-") and not re.fullmatch(r'"?[A-Za-z0-9_.\-]+==[^"\s]+"?', a)]
+    assert not loose, loose
