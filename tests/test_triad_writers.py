@@ -399,3 +399,67 @@ def test_readme_installs_the_lens_library_at_the_commit_it_names():
     assert installs, "the README no longer shows how to install the lens library"
     assert all(i == "@" + named.group(1) for i in installs), \
         "the README installs %r but states results at %s" % (installs, named.group(1))
+
+
+# --------------------------------------------------------------------------- K6: publish sends only the task's record
+
+def real_git_env(box):
+    """box.env with the recorder taken off PATH, so the scripts reach a real git and a real (local, bare) remote."""
+    e = dict(box.env)
+    e["PATH"] = os.pathsep.join(p for p in e["PATH"].split(os.pathsep) if p != str(box.tmp / "fakebin"))
+    return e
+
+
+def memory_checkout_with_unrelated_work(box, e):
+    """A real clone of a local bare remote, holding one staged and one untracked file that are not the task's."""
+    bare = box.tmp / "remote.git"
+
+    def git(*a, cwd=None):
+        r = subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid"] + list(a), env=e,
+                           cwd=cwd, capture_output=True, text=True)
+        assert r.returncode == 0, (a, r.stderr)
+        return r.stdout
+    git("init", "-q", "--bare", "-b", "main", px(bare))
+    git("init", "-q", "-b", "main", cwd=box.memory)
+    git("remote", "add", "origin", px(bare), cwd=box.memory)
+    (box.memory / "README.md").write_text("the memory root\n", encoding="utf-8")
+    git("add", "README.md", cwd=box.memory)
+    git("commit", "-q", "-m", "start", cwd=box.memory)
+    git("push", "-q", "origin", "HEAD:main", cwd=box.memory)
+    (box.memory / "unrelated-staged.md").write_text("someone's staged draft\n", encoding="utf-8")
+    git("add", "unrelated-staged.md", cwd=box.memory)
+    (box.memory / "unrelated-untracked.md").write_text("an untracked note\n", encoding="utf-8")
+    return git, bare
+
+
+def remote_files(git, bare):
+    return set(git("--git-dir", px(bare), "ls-tree", "-r", "--name-only", "main").split())
+
+
+@pytest.mark.parametrize("script", ["current", "before-2026-12-11"])
+def test_publish_sends_only_the_tasks_record_and_leaves_other_work_local(box, script):
+    """Driven both ways: the publisher before 2026-12-11 (`git add -A`) is run on the same checkout and must leak,
+    so the current one's clean result is the change's, not the fixture's."""
+    e = real_git_env(box)
+    git, bare = memory_checkout_with_unrelated_work(box, e)
+    put = PUT_SH
+    if script != "current":
+        old = subprocess.run(["git", "-C", ROOT, "show", "01b961c:triad/put_covenant_memory.sh"], env=e,
+                             capture_output=True, text=True)
+        if old.returncode != 0:
+            pytest.skip("the earlier publisher (01b961c) is not in this clone's history")
+        put = px(write_script(box.tmp / "put_before.sh", old.stdout))
+    r = run(box, put, "t-scope-1", "task_id=t-scope-1\n", "triad task memory for t-scope-1", **e)
+    assert r.returncode == 0, r.both
+    r = run(box, put, "--publish", "t-scope-1", **e)
+    assert r.returncode == 0, r.both
+    sent = remote_files(git, bare)
+    assert "task-t-scope-1.md" in sent and "audit.jsonl" in sent, sent
+    leaked = sent & {"unrelated-staged.md", "unrelated-untracked.md"}
+    if script == "current":
+        assert not leaked, "work that is not the task's reached the public remote: %s" % sorted(leaked)
+        assert "unrelated-staged.md" in git("diff", "--cached", "--name-only", cwd=box.memory), \
+            "the other staged change did not stay staged"
+    else:
+        assert leaked == {"unrelated-staged.md", "unrelated-untracked.md"}, \
+            "the earlier publisher did not leak here, so this test cannot tell the change from the fixture: %s" % sent

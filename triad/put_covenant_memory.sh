@@ -124,6 +124,9 @@ if [[ -z "$PUBLISH_ONLY" ]]; then
   fi
 fi
 
+# The writer's name rule, again here: --publish runs in its own invocation, where the block above is skipped.
+publish_name() { printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '-'; }
+
 # Sync public AI_MEMORY_ROOT to GitHub when it is a git checkout of threefold-memory
 sync_public_memory_root() {
   local root="$AI_MEMORY_ROOT"
@@ -131,14 +134,30 @@ sync_public_memory_root() {
     echo "AI_MEMORY_ROOT is not a git repo; skip push ($root)"
     return 0
   fi
-  git -C "$root" add -A
-  if git -C "$root" diff --cached --quiet; then
+  # Only what this task's put wrote goes out: its three memories and the store's audit line (2026-12-11).
+  # Until then this ran `git add -A` and a bare commit, so any other staged change and any untracked file in the
+  # memory checkout went to the public repository with the triad's record (Codex's 12-09 audit). Other changes stay
+  # local, staged or not; `commit --only` leaves the rest of the index as it was.
+  local paths=() n p
+  for n in task jlens llens; do
+    p="$(publish_name "$n-${TASK_ID}").md"
+    if [[ -e "$root/$p" ]] || git -C "$root" ls-files --error-unmatch -- "$p" >/dev/null 2>&1; then
+      paths+=("$p")
+    fi
+  done
+  [[ -e "$root/audit.jsonl" ]] && paths+=("audit.jsonl")
+  if (( ${#paths[@]} == 0 )); then
+    echo "No memory of task ${TASK_ID} under $root; nothing to publish"
+    return 0
+  fi
+  git -C "$root" add -A -- "${paths[@]}"
+  if git -C "$root" diff --cached --quiet -- "${paths[@]}"; then
     echo "No memory changes to commit"
     return 0
   fi
   git -C "$root" -c user.email="${GIT_AUTHOR_EMAIL:-grok-bot@lawless.local}" \
     -c user.name="${GIT_AUTHOR_NAME:-Grok Bot}" \
-    commit -m "triad memory: ${TASK_ID} ($(date -u +%Y-%m-%dT%H:%MZ))"
+    commit --only -m "triad memory: ${TASK_ID} ($(date -u +%Y-%m-%dT%H:%MZ))" -- "${paths[@]}"
   # Prefer GH_TOKEN HTTPS if present; else existing remote. The token is handed
   # to git through the environment (GIT_CONFIG_COUNT/KEY/VALUE, git 2.31+) as an
   # extra header for this one repository. It is never part of a remote address
