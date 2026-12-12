@@ -463,3 +463,35 @@ def test_publish_sends_only_the_tasks_record_and_leaves_other_work_local(box, sc
     else:
         assert leaked == {"unrelated-staged.md", "unrelated-untracked.md"}, \
             "the earlier publisher did not leak here, so this test cannot tell the change from the fixture: %s" % sent
+
+
+def test_publish_refuses_an_audit_line_that_carries_more_than_metadata(box):
+    """audit.jsonl goes out whole (it is a hash chain), so what a line may hold is checked: a line with a field
+    beyond the store's metadata refuses the publish and nothing reaches the remote (quorum A536, D7)."""
+    e = real_git_env(box)
+    git, bare = memory_checkout_with_unrelated_work(box, e)
+    r = run(box, PUT_SH, "t-scope-2", "task_id=t-scope-2\n", "triad task memory for t-scope-2", **e)
+    assert r.returncode == 0, r.both
+    before = git("--git-dir", px(bare), "rev-parse", "main").strip()
+    with open(box.memory / "audit.jsonl", "a", encoding="utf-8") as fh:
+        fh.write('{"action": "create", "name": "other", "body": "text that must not go public"}\n')
+    r = run(box, PUT_SH, "--publish", "t-scope-2", **e)
+    assert r.returncode != 0, r.both
+    assert "more than metadata" in r.both and "['body']" in r.both, r.both
+    assert git("--git-dir", px(bare), "rev-parse", "main").strip() == before, "something was pushed"
+
+
+def test_publish_sends_the_audit_chain_whole_when_every_line_is_metadata(box):
+    """An earlier put that was never published leaves its metadata line; it goes out with the next publish so the
+    chain's links stay whole. No other file of that put goes."""
+    e = real_git_env(box)
+    git, bare = memory_checkout_with_unrelated_work(box, e)
+    for tid in ("t-chain-a", "t-chain-b"):
+        r = run(box, PUT_SH, tid, "task_id=%s\n" % tid, "triad task memory for %s" % tid, **e)
+        assert r.returncode == 0, r.both
+    r = run(box, PUT_SH, "--publish", "t-chain-b", **e)
+    assert r.returncode == 0, r.both
+    sent = remote_files(git, bare)
+    assert "task-t-chain-b.md" in sent and "task-t-chain-a.md" not in sent, sent
+    audit = git("--git-dir", px(bare), "show", "main:audit.jsonl")
+    assert '"name": "task-t-chain-a"' in audit and '"name": "task-t-chain-b"' in audit, audit

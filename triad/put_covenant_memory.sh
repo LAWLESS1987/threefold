@@ -151,6 +151,31 @@ sync_public_memory_root() {
     return 0
   fi
   git -C "$root" add -A -- "${paths[@]}"
+  # audit.jsonl is the store's hash chain, so it goes out whole (leaving out another put's line would break every later
+  # link). What it may carry is checked instead: every line this publish adds must hold only the store's metadata
+  # fields, never text. Anything else refuses the publish, and nothing is pushed (quorum A536, D7).
+  if [[ " ${paths[*]} " == *" audit.jsonl "* ]]; then
+    local staged_audit
+    staged_audit="$(git -C "$root" diff --cached -U0 -- audit.jsonl || true)"
+    if ! printf '%s\n' "$staged_audit" | "${PYTHON_COV:-python3}" -c '
+import json, sys
+ALLOWED = {"action", "agent", "at", "content_sha", "name", "prev", "sha256"}
+bad = 0
+for line in sys.stdin:
+    if not line.startswith("+") or line.startswith("+++"):
+        continue
+    try:
+        keys = set(json.loads(line[1:]))
+    except ValueError:
+        keys = {"<not json>"}
+    if not keys <= ALLOWED:
+        bad += 1
+        print("audit line with fields beyond the metadata: %s" % sorted(keys - ALLOWED), file=sys.stderr)
+sys.exit(1 if bad else 0)'; then
+      echo "Refusing to publish ${TASK_ID}: audit.jsonl would carry more than metadata" >&2
+      return 1
+    fi
+  fi
   if git -C "$root" diff --cached --quiet -- "${paths[@]}"; then
     echo "No memory changes to commit"
     return 0
