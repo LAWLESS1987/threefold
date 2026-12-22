@@ -123,9 +123,8 @@ it does not unwrite append-only records.
 
 **Publication comes after verification.** Writing a memory never pushes. When `AI_MEMORY_ROOT` is a git checkout,
 `fire_triad.sh` commits and pushes it (`put_covenant_memory.sh --publish`) only after `verify_triad.py` has passed,
-and a `GH_TOKEN` reaches git through the environment, never in a remote address or a command line. The commit
-takes everything in the memory root, so records a failed triad left there are published by the next triad that
-verifies. `on_speak.sh` appends a `failed` tombstone entry when the triad fails after its own entry was written.
+and a `GH_TOKEN` reaches git through the environment, never in a remote address or a command line. The commit takes only this
+task's memory files and `audit.jsonl`. `on_speak.sh` appends a `failed` tombstone entry when the triad fails after its own entry was written.
 
 ## Tests
 
@@ -146,19 +145,21 @@ transformers 5.19.0, jlens 0.1.0 at 581d398):
 - `e2e_triad.sh`: a speak-turn verified with 44 checks. A wrong tombstone digest and a missing L-lens memory
   each failed with that named reason, and restoring each restored green. A broken lens file failed the triad
   before anything was appended.
-
-## Auditability baseline
-
-`python -I research_grade.py` (standard library only) drives its own checks red and green on a synthetic case, then
-checks this repository: the three results above are indexed in `docs/CLAIMS_INDEX.json` with their exact sentences
-and commands (all `custodian-run`; only `tests/test_llens.py` runs in CI, because the other two need the model and the
-lens), `docs/RETRACTED.json` is empty (nothing withdrawn), and `MANIFEST.sha256` pins every tracked file. Passing
-means the results are auditable, not that they are true.
 - `scripts/seed_demo.sh`: `MODE=apply` and `MODE=triad` both OK (scratch tombstone and memory root).
 - A 480-character speak-turn (106 positions): 12 s total, raw arrays 135 KB, memory bodies 10 KB (capture) and
   9 KB (L-lens).
 - Not exercised: a Linux run, `scripts/push_to_github.sh`, and pushing to the live `threefold-memory`
   repository (the tests use a scratch memory root that is not a git repo).
+- 2026-12-22, same platform: test_llens 28 passed, test_triad_writers 23 passed, check_against_upstream 70 of 70,
+  e2e_triad OK.
+
+## Auditability baseline
+
+`python -I research_grade.py` (standard library only) drives its own checks red and green on a synthetic case, then
+checks this repository: the three results above are indexed in `docs/CLAIMS_INDEX.json` with their exact sentences
+and commands (all `custodian-run`; `tests/test_llens.py` and `tests/test_triad_writers.py` run in CI; the other two need the model and
+the lens), `docs/RETRACTED.json` is empty (nothing withdrawn), and `MANIFEST.sha256` pins every tracked file. Passing
+means the results are auditable, not that they are true.
 
 ## Known limits
 
