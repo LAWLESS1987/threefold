@@ -57,6 +57,8 @@ if [[ "${1:-}" == "remote" && "${2:-}" == "get-url" ]]; then
   if [[ -n "${FAKE_GIT_ORIGIN:-}" ]]; then printf '%s\n' "$FAKE_GIT_ORIGIN"; exit 0; fi
   exit 2
 fi
+# the publish check reads the staged bytes: hand it the file as it stands
+for a in "$@"; do if [[ "$a" == :* ]]; then cat "$AI_MEMORY_ROOT/${a#:}"; exit 0; fi; done
 for a in "$@"; do if [[ "$a" == "diff" ]]; then exit 1; fi; done   # "something is staged"
 exit 0
 """
@@ -479,6 +481,67 @@ def test_publish_refuses_an_audit_line_that_carries_more_than_metadata(box):
     assert r.returncode != 0, r.both
     assert "more than metadata" in r.both and "['body']" in r.both, r.both
     assert git("--git-dir", px(bare), "rev-parse", "main").strip() == before, "something was pushed"
+
+
+@pytest.mark.parametrize("setting", ["color.ui=always", "diff.external=true"])
+def test_a_git_setting_cannot_blind_the_metadata_check(box, setting):
+    """The check read `git diff` output, so a user's colour or external-diff setting left it nothing to read, and it
+    passed (2026-12-22). It reads the staged bytes now."""
+    e = real_git_env(box)
+    git, bare = memory_checkout_with_unrelated_work(box, e)
+    key, value = setting.split("=")
+    git("config", key, value, cwd=box.memory)
+    r = run(box, PUT_SH, "t-blind", "task_id=t-blind\n", "triad task memory for t-blind", **e)
+    assert r.returncode == 0, r.both
+    before = git("--git-dir", px(bare), "rev-parse", "main").strip()
+    with open(box.memory / "audit.jsonl", "a", encoding="utf-8") as fh:
+        fh.write('{"action": "create", "name": "other", "body": "text that must not go public"}\n')
+    r = run(box, PUT_SH, "--publish", "t-blind", **e)
+    assert r.returncode != 0 and "['body']" in r.both, r.both
+    assert git("--git-dir", px(bare), "rev-parse", "main").strip() == before, "something was pushed"
+
+
+def test_a_private_detail_holds_its_own_task_and_no_other(box):
+    e = real_git_env(box)
+    git, bare = memory_checkout_with_unrelated_work(box, e)
+    for tid, extra in (("t-held", "reach me at someone@mail-host.com\nthe box is 192.168." + "7.21\n"), ("t-clean", "nothing private\n")):
+        r = run(box, PUT_SH, tid, "task_id=%s\n%s" % (tid, extra), "triad task memory for %s" % tid, **e)
+        assert r.returncode == 0, r.both
+    r = run(box, PUT_SH, "--publish", "t-held", **e)
+    assert r.returncode != 0 and "an email address" in r.both and "a private network address" in r.both, r.both
+    assert "someone@" not in r.both and "7.21" not in r.both, "the refusal repeated the value"
+    assert "task-t-held.md" not in remote_files(git, bare)
+    r = run(box, PUT_SH, "--publish", "t-clean", **e)
+    assert r.returncode == 0, r.both
+    sent = remote_files(git, bare)
+    assert "task-t-clean.md" in sent and "task-t-held.md" not in sent, sent
+
+
+def test_a_publish_whose_push_failed_is_pushed_by_the_next_try(box):
+    e = real_git_env(box)
+    git, bare = memory_checkout_with_unrelated_work(box, e)
+    r = run(box, PUT_SH, "t-retry", "task_id=t-retry\n", "triad task memory for t-retry", **e)
+    assert r.returncode == 0, r.both
+    away = str(bare) + ".away"
+    os.rename(bare, away)
+    assert run(box, PUT_SH, "--publish", "t-retry", **e).returncode != 0
+    assert run(box, PUT_SH, "--publish", "t-retry", **e).returncode != 0, "the remote is still away and the retry said it was done"
+    os.rename(away, bare)
+    r = run(box, PUT_SH, "--publish", "t-retry", **e)
+    assert r.returncode == 0 and "task-t-retry.md" in remote_files(git, bare), r.both
+    r = run(box, PUT_SH, "--publish", "t-retry", **e)
+    assert r.returncode == 0 and "No memory changes to commit" in r.both, r.both
+
+
+def test_the_publish_check_reads_shapes_and_passes_what_only_looks_like_one():
+    import publish_check as pc
+    held = ["a.b@mail-host.com", "at 10.0." + "0.5 now", "100.72." + "0.10", "call 312-555-0143", "1200 North Clark Street", "ghp_" + "a" * 36]
+    fine = ["3+user@users.noreply.github.com", "t@example.invalid", "127.0.0.1", "torch 2.14.1", "version 1.10.0.12", "8.8.8.8",
+            "ids 312 555 0143", "jlens@581d398", "12 Of The Best"]
+    assert [bool(pc.text_problems("x", t)) for t in held + fine] == [True] * len(held) + [False] * len(fine)
+    row = '{"action": "a", "name": "n"}'
+    assert pc.audit_problems(row, row) == [] and pc.audit_problems("", row) == []
+    assert pc.audit_problems(row, "") and pc.audit_problems("", '{"body": 1}') and pc.audit_problems("", "x")
 
 
 def test_publish_sends_the_audit_chain_whole_when_every_line_is_metadata(box):
