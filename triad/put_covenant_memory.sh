@@ -127,6 +127,23 @@ fi
 # The writer's name rule, again here: --publish runs in its own invocation, where the block above is skipped.
 publish_name() { printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '-'; }
 
+# Prefer GH_TOKEN HTTPS if present; else the existing remote. The token is handed to git through the environment
+# (GIT_CONFIG_COUNT/KEY/VALUE, git 2.31+) as an extra header for this one repository. It is never part of a remote
+# address and never an argument of any command: printf and export are shell builtins, and base64 reads standard input.
+PUBLIC_REMOTE="https://github.com/LAWLESS1987/threefold-memory.git"
+remote_name() { if [[ -n "${GH_TOKEN:-}" ]]; then printf '%s' "$PUBLIC_REMOTE"; else printf 'origin'; fi; }
+remote_git() {
+  if [[ -z "${GH_TOKEN:-}" ]]; then git -C "$AI_MEMORY_ROOT" "$@"; return; fi
+  local n="${GIT_CONFIG_COUNT:-0}" basic
+  basic="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\r\n')"
+  (
+    export GIT_CONFIG_COUNT="$((n + 1))"
+    export "GIT_CONFIG_KEY_${n}=http.${PUBLIC_REMOTE}.extraheader"
+    export "GIT_CONFIG_VALUE_${n}=Authorization: Basic ${basic}"
+    git -C "$AI_MEMORY_ROOT" "$@"
+  )
+}
+
 # Sync public AI_MEMORY_ROOT to GitHub when it is a git checkout of threefold-memory
 sync_public_memory_root() {
   local root="$AI_MEMORY_ROOT"
@@ -152,55 +169,48 @@ sync_public_memory_root() {
   fi
   git -C "$root" add -A -- "${paths[@]}"
   # audit.jsonl is the store's hash chain, so it goes out whole (leaving out another put's line would break every later
-  # link). What it may carry is checked instead: every line this publish adds must hold only the store's metadata
-  # fields, never text. Anything else refuses the publish, and nothing is pushed (quorum A536, D7).
-  if [[ " ${paths[*]} " == *" audit.jsonl "* ]]; then
-    local staged_audit
-    staged_audit="$(git -C "$root" diff --cached -U0 -- audit.jsonl || true)"
-    if ! printf '%s\n' "$staged_audit" | "${PYTHON_COV:-python3}" -c '
-import json, sys
-ALLOWED = {"action", "agent", "at", "content_sha", "name", "prev", "sha256"}
-bad = 0
-for line in sys.stdin:
-    if not line.startswith("+") or line.startswith("+++"):
-        continue
-    try:
-        keys = set(json.loads(line[1:]))
-    except ValueError:
-        keys = {"<not json>"}
-    if not keys <= ALLOWED:
-        bad += 1
-        print("audit line with fields beyond the metadata: %s" % sorted(keys - ALLOWED), file=sys.stderr)
-sys.exit(1 if bad else 0)'; then
-      echo "Refusing to publish ${TASK_ID}: audit.jsonl would carry more than metadata" >&2
+  # link). What the publish may carry is checked instead, by publish_check.py: the audit's added lines hold only the
+  # store's metadata fields (quorum A536, D7), and the task's own text holds no contact detail, private address or
+  # credential shape. Anything else refuses this publish, and nothing is pushed. The check reads the staged bytes
+  # with cat-file (2026-12-22): it read `git diff` output before, which a user's git settings can colour or replace.
+  if ! git -C "$root" diff --cached --quiet -- "${paths[@]}"; then
+    local box i=0 rc=0
+    box="$(mktemp -d)"
+    mkdir "$box/new" "$box/old"
+    : > "$box/paths"
+    for p in "${paths[@]}"; do
+      [[ -e "$root/$p" ]] || continue                         # a removal carries no text
+      printf '%s\n' "$p" >> "$box/paths"
+      git -C "$root" cat-file blob ":$p" > "$box/new/$i" || rc=1
+      [[ -s "$box/new/$i" || ! -s "$root/$p" ]] || { echo "$p: the staged bytes could not be read" >&2; rc=1; }
+      git -C "$root" cat-file blob "HEAD:$p" > "$box/old/$i" 2>/dev/null || : > "$box/old/$i"
+      i=$((i + 1))
+    done
+    if (( rc == 0 )); then
+      "${PYTHON_COV:-python3}" "$DIR/publish_check.py" "$box" || rc=1
+    fi
+    rm -rf "$box"
+    if (( rc != 0 )); then
+      echo "Refusing to publish ${TASK_ID}: see the reason above. It stays local; other tasks can still publish" >&2
       return 1
     fi
-  fi
-  if git -C "$root" diff --cached --quiet -- "${paths[@]}"; then
-    echo "No memory changes to commit"
+  else
+    # No change to commit is not the same as published: a commit whose push failed is still only here (2026-12-22).
+    local there
+    there="$(remote_git ls-remote "$(remote_name)" refs/heads/main | cut -f1)" || return 1
+    if [[ "$there" == "$(git -C "$root" rev-parse HEAD)" ]]; then
+      echo "No memory changes to commit"
+      return 0
+    fi
+    echo "No new change, but the last commit is not on the remote; pushing it"
+    remote_git push "$(remote_name)" HEAD:main
+    echo "Pushed AI_MEMORY_ROOT to LAWLESS1987/threefold-memory"
     return 0
   fi
   git -C "$root" -c user.email="${GIT_AUTHOR_EMAIL:-grok-bot@lawless.local}" \
     -c user.name="${GIT_AUTHOR_NAME:-Grok Bot}" \
     commit --only -m "triad memory: ${TASK_ID} ($(date -u +%Y-%m-%dT%H:%MZ))" -- "${paths[@]}"
-  # Prefer GH_TOKEN HTTPS if present; else existing remote. The token is handed
-  # to git through the environment (GIT_CONFIG_COUNT/KEY/VALUE, git 2.31+) as an
-  # extra header for this one repository. It is never part of a remote address
-  # and never an argument of any command: printf and export are shell builtins,
-  # and base64 reads standard input.
-  if [[ -n "${GH_TOKEN:-}" ]]; then
-    local remote="https://github.com/LAWLESS1987/threefold-memory.git"
-    local n="${GIT_CONFIG_COUNT:-0}" basic
-    basic="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\r\n')"
-    (
-      export GIT_CONFIG_COUNT="$((n + 1))"
-      export "GIT_CONFIG_KEY_${n}=http.${remote}.extraheader"
-      export "GIT_CONFIG_VALUE_${n}=Authorization: Basic ${basic}"
-      git -C "$root" push "$remote" HEAD:main
-    )
-  else
-    git -C "$root" push origin HEAD:main
-  fi
+  remote_git push "$(remote_name)" HEAD:main
   echo "Pushed AI_MEMORY_ROOT to LAWLESS1987/threefold-memory"
 }
 
